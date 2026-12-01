@@ -23,15 +23,39 @@ jobs:
           version: "0.8.15"
       - name: Tests
         run: uv run --locked --python 3.12 pytest -q
-      - name: CLI smoke test (the colleague workflow)
+      - name: CLI smoke test
         shell: bash
         run: |
           mkdir -p smoke/sub
           uv run --python 3.12 python -c "open('smoke/a.txt','w',encoding='utf-8').write('hello world ' * 3000); open('smoke/sub/café 資料.md','w',encoding='utf-8').write('# t\n' + 'word ' * 2000)"
           uv run --python 3.12 poma-estimate smoke > out.txt
           cat out.txt
-          head -1 out.txt | grep -q '^units '
+          [ "$(wc -l < out.txt)" -eq 8 ]
+          grep -q '^----- copy from here -----' out.txt
+          grep -q '^----- to here -----' out.txt
+          grep -q '^Result file: ' out.txt
+          grep -q 'nothing has been sent automatically.' out.txt
+          uv run --python 3.12 python - <<'PY'
+          import json
+          from pathlib import Path
+          from poma_estimate.result_file import desktop_directory
+          from poma_estimate.scancode import decode
+          lines = Path('out.txt').read_text(encoding='utf-8').splitlines()
+          name = lines[-2].split(': ', 2)[2]
+          saved = next(folder / name for folder in (desktop_directory(), Path.home(), Path.cwd())
+                       if (folder / name).is_file())
+          data = json.loads(saved.read_text())
+          assert data['poma_estimate_result'] is True and data['complete'] is True
+          assert data['result_lines'] == lines[1:3]
+          counts = decode(data['scan_code'])
+          assert counts['files_measured'] == counts['files_counted'] == 2
+          assert counts['counts']['markdown']['tokens'] > 1000
+          assert counts['counts']['text']['tokens'] > 5000
+          assert all(not group.get('unmeasured_files') for group in counts['counts'].values())
+          for private in ('a.txt', 'café 資料.md', str(Path('smoke').resolve())):
+              assert private not in saved.read_text() + json.dumps(counts)
+          PY
+          sed -n 2p out.txt | tr -d '\r' | grep -Eq '^Estimated PrimeCut pages billed at current rates \(not guaranteed\): [0-9,]+$'
+          sed -n 3p out.txt | tr -d '\r' | grep -Eq '^Estimated index4\.ai distribution/difficulty index \(submit this for custom pricing\): ~?[0-9,]+ files?, ~?[0-9.,]+ (B|KB|MB|GB|TB)(; [A-Za-z &]+ <?[0-9.]+%/[0-9.]+(, [A-Za-z &]+ <?[0-9.]+%/[0-9.]+)*)?$'
           grep -q '^Plain text and data (TXT, CSV, JSON, ...): 1 file,' out.txt
           grep -q '^Markdown: 1 file,' out.txt
-          uv run --python 3.12 poma-estimate smoke --json > out.json
-          uv run --python 3.12 python -c "import json; d=json.load(open('out.json')); assert d['files_measured'] == 2 and d['total_units'] >= 5 and all(not f['error'] for f in d['files']) and d['counts']['markdown']['tokens'] > 1000, d"

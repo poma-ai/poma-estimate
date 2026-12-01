@@ -158,6 +158,9 @@ def _profile_shape(shape, prof: dict) -> None:
         prof["charts"] += 1
         return
     if st == MSO_SHAPE_TYPE.PLACEHOLDER:
+        if el is not None and str(el.tag).endswith("}pic"):  # a picture placeholder with its picture filled in
+            prof["pictures"] += 1
+            return
         if shape.has_text_frame:
             t = sum(len(p.text) for p in shape.text_frame.paragraphs)
             if t > 0:
@@ -186,7 +189,7 @@ def _slide_is_visual(slide) -> bool:
             drawn = 0
         unrenderable = max(0, prof["smartart"] - drawn)
     renderable = prof["smartart"] - unrenderable
-    visual = prof["pictures"] + prof["non_text_shapes"] + prof["charts"] + renderable
+    visual = prof["pictures"] + prof["non_text_shapes"] + prof["charts"] + prof["tables"] + renderable
     if prof["text_chars"] <= 30 and visual == 0 and unrenderable == 0:
         return True
     if prof["charts"] >= 1 or renderable >= 1:
@@ -265,7 +268,7 @@ def _estimate_docx(path: Path) -> tuple[CreditBand, dict]:
 
     body_tokens = count_tokens(text)
     n_sig = _media_images(path, "word/media/")[1]
-    img_low = n_sig * SHORT_TOKENS_LOW  # only described images produce billed text
+    img_low = n_sig * SHORT_TOKENS_LOW  # only described images produce text
     img_exp = n_sig * SHORT_TOKENS_EXPECTED
     img_high = n_sig * SHORT_TOKENS_HIGH
 
@@ -362,7 +365,7 @@ def _estimate_pptx(path: Path) -> tuple[CreditBand, dict]:
 
     body_tokens = count_tokens("\n".join(text_parts))
     n_sig = min(n_images, _media_images(path, "ppt/media/")[1])
-    img_low = n_sig * SHORT_TOKENS_LOW  # only described pictures produce billed text
+    img_low = n_sig * SHORT_TOKENS_LOW  # only described pictures produce text
     img_exp = n_sig * SHORT_TOKENS_EXPECTED
     img_high = n_sig * SHORT_TOKENS_HIGH
 

@@ -108,15 +108,14 @@ def test_unmeasured_tiff_falls_back_on_size():
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="POSIX permissions only")
-def test_unreadable_folder_warns_on_stderr(tmp_path):
-    import subprocess, sys
+def test_unreadable_folder_warns_on_stderr(tmp_path, run_cli):
     locked = tmp_path / "locked"; locked.mkdir(); (locked / "a.txt").write_text("x" * 1000)
     locked.chmod(0)
     try:
-        out = subprocess.run([sys.executable, "-m", "poma_estimate", str(tmp_path)], capture_output=True, text=True, timeout=120)
+        out = run_cli(str(tmp_path))
     finally:
         locked.chmod(0o755)
-    assert out.stdout.startswith("units ") and "could not be read" in out.stderr
+    assert out.stdout.splitlines()[1].startswith("Estimated PrimeCut pages billed at current rates (not guaranteed): ") and "could not be read" in out.stderr
 
 
 def test_xhtml_with_xml_declaration_is_html(tmp_path):
@@ -127,11 +126,14 @@ def test_xhtml_with_xml_declaration_is_html(tmp_path):
 
 
 def test_json_is_ascii_safe(tmp_path):
-    import json, subprocess, sys
+    import json
+    from poma_estimate.output import render_json
+    from poma_estimate.progressive import scan_progressive
     (tmp_path / "資料.txt").write_text("hello " * 50)
-    env = dict(os.environ, PYTHONIOENCODING="cp1252")
-    out = subprocess.run([sys.executable, "-m", "poma_estimate", str(tmp_path), "--json"], capture_output=True, env=env, timeout=120)
-    assert out.returncode == 0 and json.loads(out.stdout)["files_counted"] == 1
+    report, est = scan_progressive(tmp_path)
+    data = json.loads(render_json(report, est, tmp_path).encode("cp1252"))
+    assert data["files_counted"] == 1
+    assert data["files"][0]["path"] == str(tmp_path / "資料.txt")
 
 
 def test_powerpoint_aliases_count_the_same(tmp_path):

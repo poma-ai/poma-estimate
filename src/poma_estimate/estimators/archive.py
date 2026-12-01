@@ -16,6 +16,7 @@ archives, tar files (compressed or not), .rar and .7z are not listed.
 
 from __future__ import annotations
 
+import math
 import struct
 from pathlib import Path
 
@@ -55,10 +56,16 @@ def _zip_members(path: Path) -> tuple[list[tuple[str, int]], str, int | None]:
         if cd[pos:pos + 4] != _CDH:
             return out, (TRUNCATED if out else UNREADABLE), entries
         usize, nlen, xlen, clen = struct.unpack("<I HHH", cd[pos + 24:pos + 34])
-        name = cd[pos + 46:pos + 46 + nlen].decode("utf-8", errors="replace")
+        (flags,) = struct.unpack("<H", cd[pos + 8:pos + 10])
+        raw = cd[pos + 46:pos + 46 + nlen]
+        # Bit 11 marks UTF-8 names; without it the name is CP437 (every byte maps to one character,
+        # so distinct names stay distinct and the duplicate-path rule below cannot merge them).
+        name = raw.decode("utf-8", errors="surrogateescape") if flags & 0x800 else raw.decode("cp437")
         if pos + 46 + nlen > len(cd):
             return out, (TRUNCATED if out else UNREADABLE), entries
         records += 1
+        if usize == 0xFFFFFFFF:  # ZIP64 member: real size only in the extra field; not listed
+            return [], TOO_LARGE, entries
         if not name.endswith("/"):
             out.append((name, usize))
         pos += 46 + nlen + xlen + clen
@@ -77,6 +84,8 @@ def _members(path: Path, ext: str) -> tuple[list[tuple[str, int]], str, int | No
 
 
 def estimate_archive(path: Path, ext: str) -> tuple[CreditBand, dict]:
+    from poma_estimate import distribution
+    from poma_estimate.difficulty import member_kind, text_pdf_kind
     from poma_estimate.progressive import rough_units
     from poma_estimate.scan import _classify
 
@@ -89,14 +98,25 @@ def estimate_archive(path: Path, ext: str) -> tuple[CreditBand, dict]:
     units = 0.0
     supported = nested = 0
     supported_bytes = 0
-    for name, size in members:
+    index: dict[str, dict[str, list[float]]] = {}  # distribution kind -> index row -> [pages, files] of the members
+
+    def tally(kind: str, row: str, pages: float) -> None:
+        cell = index.setdefault(kind, {}).setdefault(row, [0.0, 0.0])
+        cell[0] += pages
+        cell[1] += 1
+    # "./" segments are the archive root (tar -a writes ./name), not hidden folders: drop them
+    # first. A path listed twice (an updated zip) unpacks to one file, the last entry: count that one.
+    clean = {"/".join(q for q in n.split("/") if q not in ("", ".")): sz for n, sz in members}
+    for name, size in clean.items():
         base = name.rsplit("/", 1)[-1]
-        if any(part.startswith(".") for part in name.split("/") if part) or "__MACOSX/" in name:
+        if not name or any(part.startswith(".") for part in name.split("/")) or "__MACOSX/" in name:
             continue
         mext = base.rsplit(".", 1)[-1].lower() if "." in base else ""
         if mext in ARCHIVE_EXTS:  # not opened: estimated from its declared size, as PDFs
             nested += 1
-            units += rough_units("pdf", size)
+            n = math.ceil(rough_units("pdf", size))  # whole pages per member, as if unpacked
+            units += n
+            tally("text_pdf", text_pdf_kind(n), n)
             supported_bytes += size
             continue
         kind = _classify(mext)
@@ -104,9 +124,12 @@ def estimate_archive(path: Path, ext: str) -> tuple[CreditBand, dict]:
             continue
         supported += 1
         supported_bytes += size
-        units += rough_units(mext, size)
+        n = math.ceil(rough_units(mext, size))  # whole pages per member, as if unpacked
+        units += n
+        tally(distribution.member_kind(mext), member_kind(mext, n), n)
     if state != LISTED:  # unreadable, too large, not listable, truncated: never below the size guess
         units = max(units, rough_units("pdf", path.stat().st_size))
+        index = {"text_pdf": {"pdf_text_11": [units, 1.0]}}  # per-member pages are not known
     detail.update(
         archive_toc=state,
         archive_declared_entries=declared,
@@ -117,7 +140,13 @@ def estimate_archive(path: Path, ext: str) -> tuple[CreditBand, dict]:
         archive_nested_archives=nested,
         contents_from="listing" if state == LISTED else "size guess",
         unpacked_units_est=round(units, 1),
+        archive_index={k: {r: [round(p, 1), f] for r, (p, f) in rows.items()} for k, rows in index.items()},
+        archive_rows={r: round(sum(rows[r][0] for rows in index.values() if r in rows), 1)
+                      for r in {r for rows in index.values() for r in rows}},
         pages=max(1, round(units)),
     )
+    if state == LISTED and supported + nested == 0:  # nothing inside would be ingested: no pages
+        detail["pages"] = 0
+        return CreditBand(0, 0, 0), detail
     exp = max(1, round(units))
     return CreditBand(max(1, round(units * 0.5)), exp, max(1, round(units * 2))), detail

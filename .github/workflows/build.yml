@@ -57,15 +57,35 @@ jobs:
             --optimize 2 \
             --noconfirm \
             src/poma_estimate/__main__.py
-      - name: Smoke test (real run, JSON checked)
+      - name: Smoke test (real run, saved result checked)
         shell: bash
         run: |
           mkdir smoke
           uv run python -c "open('smoke/a.txt','w').write('hello world ' * 3000)"
-          ./dist/${{ matrix.artifact }}* smoke --json > out.json
+          ./dist/${{ matrix.artifact }}* smoke > out.txt
           ./dist/${{ matrix.artifact }}* --version
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then ./dist/${{ matrix.artifact }}* --version | grep -qxF "poma-estimate ${GITHUB_REF_NAME#v}"; fi
-          uv run python -c "import json; d=json.load(open('out.json')); assert d['total_units']>=5 and d['files_measured']==1 and not d['files'][0]['error'], d"
+          uv run python - <<'PY'
+          import json
+          from pathlib import Path
+          from poma_estimate.result_file import desktop_directory
+          from poma_estimate.scancode import decode
+          lines = Path('out.txt').read_text(encoding='utf-8').splitlines()
+          assert len(lines) == 7
+          assert lines[0] == '----- copy from here -----' and lines[-3] == '----- to here -----'
+          assert lines[-2].startswith('Result file: ')
+          assert lines[-1].endswith('nothing has been sent automatically.')
+          name = lines[-2].split(': ', 2)[2]
+          saved = next(folder / name for folder in (desktop_directory(), Path.home(), Path.cwd())
+                       if (folder / name).is_file())
+          data = json.loads(saved.read_text())
+          assert data['poma_estimate_result'] is True and data['complete'] is True
+          assert data['result_lines'] == lines[1:3]
+          counts = decode(data['scan_code'])
+          assert counts['files_measured'] == counts['files_counted'] == 1
+          assert counts['counts']['text']['tokens'] > 5000
+          assert not counts['counts']['text'].get('unmeasured_files')
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}

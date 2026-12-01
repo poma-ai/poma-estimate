@@ -104,3 +104,46 @@ def test_unlisted_archive_is_counted_by_size_not_as_one_unit(tmp_path):
     assert r.band.expected > 100
     g, m = measures_for(r.detail, r.ext, r.size_bytes)
     assert g == "archive" and m["unlisted_files"] == 1 and m["bytes"] == r.size_bytes  # counted by size only
+
+
+def test_zip_members_each_round_up_to_whole_pages(tmp_path):
+    """Each member is a file of its own: its size guess rounds up per member, like an unpacked file
+    (1.5625 pages each -> 2 each), never summed as fractions and rounded once."""
+    p = tmp_path / "many.zip"
+    _zip(p, {f"t{i}.txt": "a" * 4800 for i in range(100)})  # 4,800 B = 1.5625 blocks by the size model
+    r = estimate_one(p)
+    assert r.band.expected == 200
+
+
+def test_mixed_zip_rounds_each_member(tmp_path):
+    import io as _io
+    inner = _io.BytesIO()
+    with zipfile.ZipFile(inner, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("pad.bin", b"\0" * 40_000)
+    p = tmp_path / "mixed.zip"
+    _zip(p, {"a.txt": "a" * 4800, "b.md": "x" * 100, "inner.zip": inner.getvalue(), "c.unknownext": "x"})
+    r = estimate_one(p)
+    # a.txt 1.5625 -> 2, b.md tiny -> 1, inner.zip as a PDF of ~40 KB (~1.3) -> 2, unknown ignored
+    assert r.band.expected == 5
+
+
+def test_listed_zip_with_no_supported_members_counts_zero(tmp_path):
+    p = tmp_path / "cad.zip"
+    _zip(p, {"a.dwg": "x" * 5000, "b.dwg": "y" * 5000})
+    r = estimate_one(p)
+    assert r.detail["archive_toc"] == "listed" and r.band.expected == r.band.low == r.band.high == 0
+
+
+def test_unlisted_zip_keeps_its_size_guess(tmp_path):
+    p = tmp_path / "bad.zip"
+    p.write_bytes(b"PK\x03\x04garbage")
+    assert estimate_one(p).band.expected >= 1
+
+
+def test_dot_slash_member_paths_are_not_hidden(tmp_path):
+    """tar -a writes zips with ./name members; ./ is the archive root, not a hidden folder."""
+    p = tmp_path / "bundle.zip"
+    _zip(p, {"./a.txt": "a" * 4800, "./sub/b.md": "x" * 100, "./.hidden.txt": "h" * 4800, "./": ""})
+    r = estimate_one(p)
+    d = r.detail
+    assert d["archive_supported_members"] == 2 and r.band.expected == 3  # a.txt 2 + b.md 1; .hidden skipped

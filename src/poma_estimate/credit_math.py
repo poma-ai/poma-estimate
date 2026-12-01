@@ -1,7 +1,8 @@
-"""Canonical POMA unit math.
+"""Canonical POMA unit math. A unit is a PrimeCut page.
 
-units = max(pages, ceil(tokens / 1000)) per file. Kept as a tiny pure module
-so it can be checked by hand.
+units = max(pages, ceil(tokens / 1000)) per file, where audio and video count
+their started minutes as pages. Kept as a tiny pure module so it can be
+checked by hand.
 """
 
 from dataclasses import dataclass
@@ -129,10 +130,10 @@ def corner_max(*corners: int) -> int:
 # credits up when the token side already dominates. Errs generous so
 # fast-mode estimates never under-quote relative to full-mode.
 FAST_MODE_TOKEN_OVERHEAD = {
-    "pdf":  1.05,   # safety margin on top of measured 1.3%
-    "docx": 1.30,   # safety margin on measured 23%
+    "pdf":  1.05,   # safety allowance on top of measured 1.3%
+    "docx": 1.30,   # safety allowance on measured 23%
     "dotx": 1.30,
-    "xlsx": 1.25,   # safety margin on measured 17%
+    "xlsx": 1.25,   # safety allowance on measured 17%
     "xltx": 1.25,
     "pptx": 1.10,   # measured parity, modest safety for speaker notes
     "potx": 1.10,

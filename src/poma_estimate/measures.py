@@ -1,8 +1,9 @@
-"""What the tool reports besides units: plain counts per file-type group.
+"""What the tool reports besides units: plain counts per file-type group, and the
+index4.ai figure (files and bytes as they would be uploaded), summed from those counts.
 
 Every number here is a count a customer can check against their own files (files, bytes, pages,
-pages without a text layer, extracted text tokens, images that get described, slides that get
-read visually, files that need a format conversion). No prices and no weights live in this module.
+pages with little or no text, extracted text tokens, images that get described, slides that get
+read visually, files that need a format conversion). No weights live in this module.
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ FIELDS = {
     "image": ["frames", "large_files", "converted_files"],
     "audio": ["minutes"],
     "video": ["minutes"],
-    "archive": ["contained_files", "contained_bytes", "unlisted_files"],
+    "archive": ["contained_files", "contained_bytes", "unlisted_files", "unlisted_bytes", "nested_archives"],
     "other": [],
 }
 
@@ -99,10 +100,10 @@ def group_of(ext: str, kind: str | None) -> str:
     return "other"
 
 
-def _tokens(d: dict) -> float:
+def _tokens(d: dict) -> float | None:
     for k in ("body_tokens_extracted", "body_tokens"):
-        if d.get(k) is not None:
-            return float(d[k])
+        if k in d:
+            return float(d[k]) if d[k] is not None else None
     return float(d.get("tokens_expected") or 0)
 
 
@@ -122,9 +123,9 @@ def measures_for(detail: dict, ext: str, size_bytes: int) -> tuple[str, dict]:
     pages = float(d.get("pages") or 1)
     conv = 1 if ext in FORMAT_CONVERSION_EXTS else 0
     if g == "pdf":
-        est = d.get("ocr_pages_est")
-        scan = float(est) if est is not None else (pages if d.get("scanned") else 0.0)
-        m.update(pages=pages, scanned_pages=scan, scanned_files=1 if d.get("scanned") else 0,
+        scan = d.get("ocr_pages_est", pages if d.get("scanned") else 0.0)
+        m.update(pages=pages, scanned_pages=float(scan) if scan is not None else None,
+                 scanned_files=int(bool(d.get("scanned"))) if scan is not None else None,
                  tokens=_tokens(d), images=_images(d))
     elif g == "converted_docs":
         if kind == "image":  # multi-page TIFF: each frame becomes a scanned page with its page image
@@ -156,8 +157,37 @@ def measures_for(detail: dict, ext: str, size_bytes: int) -> tuple[str, dict]:
         listed = str(d.get("archive_toc", "")) == "listed"
         m.update(contained_files=float(d.get("archive_supported_members") or 0) if listed else 0.0,
                  contained_bytes=float(d.get("archive_supported_bytes") or 0) if listed else 0.0,
-                 unlisted_files=0 if listed else 1)
-    return g, m
+                 unlisted_files=0 if listed else 1, unlisted_bytes=0 if listed else size_bytes,
+                 nested_archives=float(d.get("archive_nested_archives") or 0) if listed else 0.0)
+    # Unavailable measurements contribute neither counts nor text-density observations.
+    return g, {k: v for k, v in m.items() if v is not None}
+
+
+def index4ai_counts(group: str, c: dict) -> tuple[float, float]:
+    """index4.ai's rule for one file or one group: (files, bytes) as they would be uploaded.
+
+    A file counts as one file of its size. POMA does not unpack archives, so an archive counts as
+    the supported files inside it (their uncompressed size); one that could not be listed or read
+    counts as one file of its own size. Uses no page, token or PrimeCut figure."""
+    if group != "archive":
+        return c.get("files", 0), c.get("bytes", 0)
+    return (c.get("contained_files", 0) + c.get("unlisted_files", 0) + c.get("unmeasured_files", 0),
+            c.get("contained_bytes", 0) + c.get("unlisted_bytes", 0) + c.get("unmeasured_bytes", 0))
+
+
+def index4ai_totals(counts: dict) -> dict:
+    """Sum of index4ai_counts over the groups. `exact` is False when an archive was counted as one
+    file because its contents are unknown (the true file count is then higher): an archive that
+    could not be listed or read, or an archive inside a listed one (those are not opened)."""
+    files = nbytes = 0
+    for g, c in counts.items():
+        f, b = index4ai_counts(g, c)
+        files += f
+        nbytes += b
+    a = counts.get("archive") or {}
+    as_one = int(round(a.get("unlisted_files", 0) + a.get("unmeasured_files", 0) + a.get("nested_archives", 0)))
+    return {"files": int(round(files)), "bytes": int(round(nbytes)),
+            "archives_counted_as_one_file": as_one, "exact": as_one == 0}
 
 
 def size_only(ext: str, kind: str | None, size_bytes: int) -> tuple[str, dict]:
@@ -203,14 +233,15 @@ def rounded(totals: dict) -> dict:
 
 
 def _fmt_bytes(n: int) -> str:
-    for unit, div in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+    for unit, div, up in (("TB", 1e12, None), ("GB", 1e9, "TB"), ("MB", 1e6, "GB"), ("KB", 1e3, "MB")):
         if n >= div:
-            return f"{n / div:,.1f} {unit}"
+            t = f"{n / div:,.1f}"
+            return f"1.0 {up}" if up and t == "1,000.0" else f"{t} {unit}"  # never "1,000.0 MB"
     return f"{n} B"
 
 
 _NAMES = {
-    "pages": "pages", "scanned_pages": "pages without a text layer", "scanned_files": "fully scanned files",
+    "pages": "pages", "scanned_pages": "pages with under 200 characters of text", "scanned_files": "fully scanned files",
     "tokens": "text tokens", "images": "images", "converted_files": "files needing format conversion",
     "slides": "slides", "visual_slides": "slides with visual content", "files_with_visual_slides": "decks with visual slides",
     "frames": "image frames", "large_files": "images of 1 MB or more", "minutes": "minutes",
@@ -218,7 +249,7 @@ _NAMES = {
 }
 
 
-_SINGULAR = {"pages": "page", "scanned_pages": "page without a text layer", "scanned_files": "fully scanned file",
+_SINGULAR = {"pages": "page", "scanned_pages": "page with under 200 characters of text", "scanned_files": "fully scanned file",
              "tokens": "text token", "images": "image", "converted_files": "file needing format conversion",
              "slides": "slide", "visual_slides": "slide with visual content", "files_with_visual_slides": "deck with visual slides",
              "frames": "image frame", "large_files": "image of 1 MB or more", "minutes": "minute",
@@ -242,6 +273,8 @@ def describe(counts: dict) -> list[str]:
             if k == "contained_bytes":
                 if v:
                     parts.append(f"{_fmt_bytes(v)} inside")
+                continue
+            if k in ("unlisted_bytes", "nested_archives"):
                 continue
             if v:
                 parts.append(f"{v:,} {_SINGULAR.get(k, _NAMES[k]) if v == 1 else _NAMES[k]}")

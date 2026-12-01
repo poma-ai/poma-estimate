@@ -18,79 +18,32 @@ warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
 warnings.filterwarnings("ignore", module="PIL")  # large-image and corrupt-EXIF notices: noise for an estimate
 
 from poma_estimate import __version__
-from poma_estimate.output import archive_summary, render_json, render_table, render_two_numbers, stage_line
+from poma_estimate.output import archive_summary, render_two_numbers, stage_line
 from poma_estimate.progressive import scan_progressive
+from poma_estimate.terminal import safe_terminal_output, visible
 
 
-def _positive_int(v: str) -> int:
-    n = int(v)
-    if n < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
-    return n
-
-
-def _positive_float(v: str) -> float:
-    f = float(v)
-    if not f > 0 or f == float("inf"):
-        raise argparse.ArgumentTypeError("must be a positive number")
-    return f
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        if message.startswith("unrecognized arguments:"):
+            message = "unrecognized arguments"
+        elif ": ignored explicit argument " in message:
+            message = message.partition(": ignored explicit argument ")[0] + ": does not take a value"
+        super().error(visible(message))
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = _Parser(
         prog="poma-estimate",
+        add_help=False,
+        allow_abbrev=False,
         description=(
-            "Scan a folder (or single file) and estimate its size in "
-            "POMA units. Hidden files and symlinks are skipped."
+            "Scan a folder (or single file) and print two lines: the estimated PrimeCut pages and "
+            "the index4.ai files, storage and distribution to send for a custom quote. Hidden files and symlinks are skipped."
         ),
     )
     p.add_argument("path", type=Path, nargs="?", help="folder or file to scan (asked for if omitted)")
-    p.add_argument(
-        "--no-recurse",
-        action="store_true",
-        help="do not descend into subfolders",
-    )
-    p.add_argument(
-        "--json",
-        action="store_true",
-        help="emit JSON instead of a human-readable table",
-    )
-    p.add_argument(
-        "--include-icloud",
-        action="store_true",
-        help=(
-            "include macOS iCloud Drive placeholder files (will trigger "
-            "a download for each). Default: skip them."
-        ),
-    )
-    p.add_argument(
-        "--workers",
-        type=_positive_int,
-        default=min(8, os.cpu_count() or 1),
-        help=(
-            "parallel worker processes for per-file estimation. "
-            "Default: min(8, CPU count)."
-        ),
-    )
-    p.add_argument(
-        "--budget",
-        type=_positive_float,
-        default=600.0,
-        help=(
-            "maximum seconds to spend (default 600). Large folders are "
-            "estimated from growing random samples and the best estimate "
-            "so far is reported when time runs out."
-        ),
-    )
-    p.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help=(
-            "show per-file breakdown table in addition to the summary "
-            "total. Default: summary only."
-        ),
-    )
+    p.add_argument("--help", action="help", help="show this help message and exit")
     p.add_argument(
         "--version",
         action="version",
@@ -99,6 +52,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
+@safe_terminal_output
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.path is None:
@@ -115,49 +69,80 @@ def main(argv: list[str] | None = None) -> int:
     if not root.exists() and str(args.path).strip() != str(args.path):
         root = Path(str(args.path).strip()).expanduser().resolve()  # a dragged path carries a trailing space
     if not root.exists():
-        print(f"error: path does not exist: {root}", file=sys.stderr)
+        print("error: the selected path does not exist; check the folder or file you selected.", file=sys.stderr)
         return 2
 
-    console = Console(stderr=False)
+    from poma_estimate.result_file import display_location, result_paths, write_result
+    paths = result_paths(root=root)
+    print("This tool works on this computer and opens no network connection itself.\n"
+          "You may switch off the internet while it runs.",
+          file=sys.stderr, flush=True)
+    print("The tool will try to save a result file, normally on your Desktop; "
+          "the exact place is printed at the end.", file=sys.stderr, flush=True)
+    handoff = "Send the result file, or copy the text between the two lines, to POMA"
+    print(handoff + ".", file=sys.stderr, flush=True)
+
     err = Console(stderr=True, highlight=False, width=200)
-    if not args.json:
-        err.print(f"Scanning {root}… (press Ctrl+C at any time to stop and keep the estimate so far)",
-                  style="dim", markup=False)
+    err.print("Scanning… (press Ctrl+C to stop and keep the estimate so far)",
+              style="dim", markup=False)
 
     def on_stage(est) -> None:
-        err.print(stage_line(est), style="dim", markup=False)
+        err.print(visible(stage_line(est)), style="dim", markup=False)
 
     report, est = scan_progressive(
         root,
-        recursive=not args.no_recurse,
-        include_icloud=args.include_icloud,
-        workers=args.workers,
-        budget=args.budget,
+        recursive=True,
+        include_icloud=False,
+        workers=min(8, os.cpu_count() or 1),
+        budget=600.0,
         on_stage=on_stage,
         processes=True,
     )
 
-    if args.json:
-        print(render_json(report, est, root))
-        return 0
-    if args.verbose:
-        render_table(report, est, root, err)  # the table is context: stderr, so stdout stays two lines
-    render_two_numbers(est, console)
+    if est.stopped == "stopped by user":
+        err.print("Stopped early by Ctrl+C; the results below keep the estimate so far."
+                  + (" The folder walk is incomplete; only discovered files are included."
+                     if report.walk_incomplete else "")
+                  + (" No files were measured; this is a size-based guess." if not est.measured else
+                     " Unmeasured files are estimated from samples or size."),
+                  markup=False)
+
+    print("----- copy from here -----", flush=True)
+    render_two_numbers(report, est)
+    print("----- to here -----", flush=True)
+    if est.stopped == "time budget reached" and report.walk_incomplete:
+        print("The time limit ended the folder walk; only discovered files are included.",
+              file=sys.stderr, flush=True)
     if est.stopped == "time budget reached" and est.eta_all:
         total = est.elapsed + est.eta_all
-        more = int(est.elapsed + est.eta_all * 1.2) // 60 * 60 + 60  # 20% headroom over the forecast
-        err.print(f"The time limit ({args.budget:.0f} s) ended the scan with {est.measured:,} of {est.total:,} files "
-                  f"measured. Measuring every file would take about {max(1, round(total / 60))} min in total: "
-                  f"run again with --budget {more} for a tighter estimate (Ctrl+C still stops early).", markup=False)
-    if report.unreadable_dirs or report.walk_incomplete:
+        err.print(f"The time limit (600 s) ended the scan with {est.measured:,} of {est.total:,} files "
+                  f"measured. Measuring every file would take about {max(1, round(total / 60))} min in total.",
+                  markup=False)
+    if report.unreadable_dirs:
         err.print(f"warning: {report.unreadable_dirs:,} folder(s) could not be read"
                   + (" and the folder walk was cut short" if report.walk_incomplete else "")
                   + "; files in them are not counted.", markup=False)
-    failed = sum(1 for r in report.results if r.error)
-    if failed:
-        err.print(f"{failed:,} of the measured files could not be read (for example password-protected or damaged); "
-                  f"they and the files they stand for are counted by size only (details with --json or -v).",
+    if report.cloud_dirs_skipped:
+        err.print(f"{report.cloud_dirs_skipped:,} online-only folder(s) were not listed; their contents are not counted.",
                   markup=False)
+    if report.result_files_skipped:
+        err.print(f"{report.result_files_skipped:,} earlier poma-estimate result files in this folder were not counted.",
+                  markup=False)
+    if report.icloud_skipped:
+        from poma_estimate.measures import _fmt_bytes
+        print(f"{len(report.icloud_skipped):,} files ({_fmt_bytes(report.cloud_skipped_bytes)}) "
+              "are stored online only and were not counted. "
+              "Make them available offline and run again to include them.", file=sys.stderr, flush=True)
+    failed = [r for r in report.results if r.error]
+    if failed:
+        err.print(f"{len(failed):,} of the measured files could not be read (for example password-protected or damaged); "
+                  "they and the files they stand for are counted by size only.",
+                  markup=False)
+        for result in failed[:20]:
+            path = result.path.relative_to(root) if result.path != root else result.path.name
+            print(f"  {visible(path)}: {visible(result.error)}", file=sys.stderr, flush=True)
+        if len(failed) > 20:
+            print(f"  and {len(failed) - 20:,} more", file=sys.stderr, flush=True)
     a = archive_summary(report)
     if a["measured"]:
         msg = (f"Archives are counted by their estimated contents (the {a['measured']:,} measured ones hold "
@@ -165,6 +150,16 @@ def main(argv: list[str] | None = None) -> int:
         if a["not_listed"]:
             msg += f"; {a['not_listed']:,} of the measured ones could not be listed and are estimated from their size"
         err.print(msg + ".", style="dim", markup=False)
+    try:
+        destination = write_result(paths, report, est, root)
+    except OSError as exc:
+        print(f"error: {visible(exc)}; copy the text between the two lines and send it to POMA. "
+              "Nothing has been sent automatically.",
+              file=sys.stderr)
+        return 1
+    location = display_location(destination)
+    print(f"Result file: {visible(location)}", flush=True)
+    print(handoff + "; nothing has been sent automatically.", flush=True)
     return 0
 
 
@@ -186,6 +181,7 @@ def _reap_children() -> None:
             pass
 
 
+@safe_terminal_output
 def run() -> None:
     """Entry point: exit hard after flushing, so a worker thread stuck in a
     broken file can never keep the process alive past the time budget."""
@@ -201,8 +197,10 @@ def run() -> None:
             rc = 130
         except BrokenPipeError:
             rc = 141
-        except Exception as e:
-            print(f"error: {e.__class__.__name__}: {e}", file=sys.stderr)
+        except Exception:
+            print("Something went wrong inside the tool. Nothing was sent. Any results already printed still stand. "
+                  "If a complete copy block was printed, copy only the text between the two lines to POMA.",
+                  file=sys.stderr)
             rc = 1
         for f in (sys.stdout, sys.stderr):
             try:

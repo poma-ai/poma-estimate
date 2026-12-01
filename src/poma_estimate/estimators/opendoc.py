@@ -4,6 +4,7 @@ ODF is a zip with content.xml + meta.xml. We pull text via odfpy and
 count embedded images by scanning the Pictures/ folder in the zip.
 """
 
+import re
 import zipfile
 from pathlib import Path
 
@@ -18,6 +19,39 @@ from poma_estimate.tokenizer import count_tokens
 OPENDOC_EXTS = {"odt", "ods", "odp"}
 
 _CHARS_PER_PAGE_FALLBACK = 3000
+
+
+_NS = {k: f"urn:oasis:names:tc:opendocument:xmlns:{v}" for k, v in (
+    ("office", "office:1.0"), ("draw", "drawing:1.0"), ("presentation", "presentation:1.0"),
+    ("table", "table:1.0"), ("chart", "chart:1.0"))}
+_DRAWN = {"image", "object", "object-ole", "plugin", "custom-shape", "rect", "ellipse", "circle", "line",
+          "polyline", "polygon", "path", "connector", "measure", "regular-polygon"}
+
+
+def _odp_slides(content: bytes) -> tuple[int, int]:
+    """(slides, slides read visually) from an ODP's content.xml, parsed by namespace. Like PPTX, a
+    slide is read visually when it holds a picture, chart, embedded object, table or drawing shape,
+    or hardly any visible text (30 characters or fewer). Speaker notes are not part of the slide."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(content)
+    q = lambda ns, local: f"{{{_NS[ns]}}}{local}"
+    pres = root.find(f"{q('office', 'body')}/{q('office', 'presentation')}")
+    pages = pres.findall(q("draw", "page")) if pres is not None else []
+    notes, drawn = q("presentation", "notes"), {q("draw", n) for n in _DRAWN} | {q("table", "table")}
+    visual = 0
+    for page in pages:
+        chars, is_visual, stack = 0, False, [page]
+        while stack and not is_visual:
+            el = stack.pop()
+            if el.tag == notes:
+                continue
+            if el.tag in drawn or str(el.tag).startswith(f"{{{_NS['chart']}}}"):
+                is_visual = True
+                break
+            chars += len((el.text or "").strip()) + (len((el.tail or "").strip()) if el is not page else 0)
+            stack.extend(el)
+        visual += is_visual or chars <= 30
+    return len(pages), visual
 
 
 def _read_text_via_odfpy(path: Path) -> str:
@@ -95,11 +129,10 @@ def estimate_opendoc(path: Path) -> tuple[CreditBand, dict]:
         # paginated text doc — heuristic chars-per-page
         pages = max(1, (len(text) + _CHARS_PER_PAGE_FALLBACK - 1) // _CHARS_PER_PAGE_FALLBACK)
     elif ext == "odp":
-        # presentation — slide count via direct XML scan (one
-        # draw:page per slide).
+        # presentation: slides are the draw:page elements of office:presentation
         with zipfile.ZipFile(path) as zf:
-            content = zf.read("content.xml").decode("utf-8", errors="replace")
-        pages = max(1, content.count("<draw:page"))
+            n_slides, visual_slides = _odp_slides(zf.read("content.xml"))
+        pages = max(1, n_slides)
     else:
         # spreadsheet — 1 page like xlsx
         pages = 1
@@ -116,6 +149,7 @@ def estimate_opendoc(path: Path) -> tuple[CreditBand, dict]:
     return band, {
         "kind": ext,
         "pages": pages,
+        **({"visual_slides": visual_slides} if ext == "odp" else {}),
         "body_tokens": body_tokens,
         "n_images_total": n_images,
         "n_images_unique": n_images,

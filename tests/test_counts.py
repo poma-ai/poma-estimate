@@ -63,7 +63,7 @@ def test_totals_describe_as_plain_count_lines():
     add(t, *measures_for({"kind": "video", "minutes": 20.0}, "mp4", 0))
     lines = describe(rounded(t))
     pdf = next(l for l in lines if l.startswith("PDF: "))
-    assert pdf.startswith("PDF: 3 files, ") and "7 pages" in pdf and "4 pages without a text layer" in pdf and "1 fully scanned file" in pdf
+    assert pdf.startswith("PDF: 3 files, ") and "7 pages" in pdf and "4 pages with under 200 characters of text" in pdf and "1 fully scanned file" in pdf
     assert "2,687 text tokens" in pdf and "1 image" in pdf
     assert any(l.startswith("Video: 1 file, ") and "20 minutes" in l for l in lines)
 
@@ -138,7 +138,7 @@ def test_opendoc_spreadsheet_and_presentation_are_read(tmp_path):
     assert d["body_tokens"] > 30 and d["pages"] == 1
 
 
-def test_tiff_named_jpg_is_still_billed_per_frame(tmp_path):
+def test_tiff_named_jpg_is_still_counted_per_frame(tmp_path):
     from PIL import Image
     from poma_estimate.scan import estimate_one
     frames = [Image.new("L", (300, 300), 255 - 10 * i) for i in range(5)]

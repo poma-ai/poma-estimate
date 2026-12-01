@@ -1,6 +1,7 @@
 """Folder walker + dispatch."""
 
 import os
+import stat
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -8,6 +9,7 @@ from pathlib import Path
 
 from poma_estimate.credit_math import CreditBand
 from poma_estimate.magic import detect_real_ext
+from poma_estimate.result_file import is_result_file, is_result_name
 from poma_estimate.estimators import (
     EPUB_EXTS,
     HTML_EXTS,
@@ -52,6 +54,13 @@ class ScanReport:
     unsupported: int = 0
     unreadable_dirs: int = 0
     walk_incomplete: bool = False
+    cloud_sizes: dict[Path, tuple[str, int]] = field(default_factory=dict)
+    cloud_dirs_skipped: int = 0
+    result_files_skipped: int = 0
+
+    @property
+    def cloud_skipped_bytes(self) -> int:
+        return sum(size for _, size in self.cloud_sizes.values())
 
 
 _SKIPPED_EXTS = {"ds_store"}
@@ -59,9 +68,40 @@ _SKIPPED_EXTS = {"ds_store"}
 # macOS marks iCloud Drive placeholder files (data not on disk) with
 # the BSD UF_DATALESS flag. Opening such a file triggers a network
 # download — which on a 2k-file Downloads folder means hammering iCloud
-# for hundreds of MB. We skip these by default and report them so the
-# customer can choose whether to materialize.
+# for hundreds of MB. Always skip these; the customer can make them
+# available locally before starting a scan.
 _UF_DATALESS = 0x40000000
+
+
+def is_cloud_placeholder(st) -> bool:
+    """Metadata only: never open a file or enumerate a directory to decide.
+
+    Windows cloud reparse tags survive hydration; only offline/recall
+    attributes indicate unavailable content. Pinned/unpinned flags express
+    intent, not current availability. Linux os.stat
+    exposes no portable offline/recall attribute; mounted storage remains
+    the user's choice. Sparse files alone are not cloud placeholders.
+    """
+    mask = 0x1000 | 0x40000
+    if not stat.S_ISDIR(getattr(st, "st_mode", 0)):
+        mask |= 0x400000
+    return bool(getattr(st, "st_flags", 0) & _UF_DATALESS
+                # FILE_ATTRIBUTE_OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
+                or getattr(st, "st_file_attributes", 0) & mask)
+
+
+def record_cloud(report: ScanReport, path: Path, st) -> None:
+    if stat.S_ISDIR(st.st_mode):
+        report.cloud_dirs_skipped += 1
+        report.walk_incomplete = True  # contents and their sizes cannot be known without listing
+    else:
+        record_cloud_file(report, path, path.suffix.lstrip(".").lower(), st.st_size)
+
+
+def record_cloud_file(report: ScanReport, path: Path, ext: str, size: int) -> None:
+    if path not in report.cloud_sizes:
+        report.icloud_skipped.append(path)  # retain the existing JSON/schema field
+    report.cloud_sizes[path] = (ext, size)
 
 
 def _is_icloud_placeholder(path: Path) -> bool:
@@ -69,8 +109,7 @@ def _is_icloud_placeholder(path: Path) -> bool:
         st = os.lstat(path)
     except OSError:
         return False
-    flags = getattr(st, "st_flags", 0)
-    return bool(flags & _UF_DATALESS)
+    return is_cloud_placeholder(st)
 
 
 def _classify(ext: str) -> str | None:
@@ -101,9 +140,20 @@ def _classify(ext: str) -> str | None:
     return None
 
 
-def iter_files(root: Path, recursive: bool = True) -> Iterator[Path]:
+def iter_files(root: Path, recursive: bool = True, report: ScanReport | None = None) -> Iterator[Path]:
     """Yield regular files; skip hidden entries and never follow symlinks."""
-    if root.is_file():
+    st = root.stat(follow_symlinks=False)
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISDIR(st.st_mode) and is_cloud_placeholder(st):
+        if report is not None:
+            record_cloud(report, root, st)
+        return
+    if stat.S_ISREG(st.st_mode):
+        if is_cloud_placeholder(st):
+            if report is not None and _classify(root.suffix.lstrip(".").lower()) is not None:
+                record_cloud(report, root, st)
+            return
         yield root
         return
     stack = [str(root)]
@@ -121,9 +171,23 @@ def iter_files(root: Path, recursive: bool = True) -> Iterator[Path]:
                     if e.is_symlink():
                         continue
                     if e.is_dir(follow_symlinks=False):
+                        st = e.stat(follow_symlinks=False)
+                        if is_cloud_placeholder(st):
+                            if report is not None:
+                                record_cloud(report, Path(e.path), st)
+                            continue
                         if recursive:
                             stack.append(e.path)
                     elif e.is_file(follow_symlinks=False):
+                        st = e.stat(follow_symlinks=False)
+                        if is_cloud_placeholder(st):
+                            if report is not None and _classify(Path(e.path).suffix.lstrip(".").lower()) is not None:
+                                record_cloud(report, Path(e.path), st)
+                            continue
+                        if is_result_name(e.name) and is_result_file(Path(e.path), st.st_size):
+                            if report is not None:
+                                report.result_files_skipped += 1
+                            continue
                         yield Path(e.path)
                 except OSError:
                     continue
@@ -131,7 +195,14 @@ def iter_files(root: Path, recursive: bool = True) -> Iterator[Path]:
 
 def estimate_one(path: Path, fast: bool = False) -> FileResult:
     claimed_ext = path.suffix.lstrip(".").lower()
-    size = path.stat().st_size
+    st = path.stat(follow_symlinks=False)
+    size = st.st_size
+    # Recheck at dispatch, before even the magic sniff: cloud state can change
+    # after discovery, and callers can also invoke this reader directly.
+    if is_cloud_placeholder(st):
+        return FileResult(path, claimed_ext, size, CreditBand(0, 0, 0),
+                          {"kind": _classify(claimed_ext), "cloud_placeholder": True},
+                          "stored online only; not counted")
 
     # Magic-byte sniff in case the extension lies. detect_real_ext
     # returns None when there's no mismatch, so the hot path is just
@@ -215,12 +286,12 @@ def scan_path(
     report = ScanReport()
 
     def candidates() -> Iterator[Path]:
-        for p in iter_files(root, recursive):
+        for p in iter_files(root, recursive, report):
             if _classify(p.suffix.lstrip(".").lower()) is None:
                 report.unsupported += 1
                 continue
-            if not include_icloud_placeholders and _is_icloud_placeholder(p):
-                report.icloud_skipped.append(p)
+            if _is_icloud_placeholder(p):
+                record_cloud(report, p, p.stat(follow_symlinks=False))
                 continue
             yield p
 
@@ -228,9 +299,15 @@ def scan_path(
         if progress and len(report.results) % 500 == 0:
             progress(len(report.results))
 
+    def accept(result: FileResult) -> None:
+        if result.detail.get("cloud_placeholder"):
+            record_cloud_file(report, result.path, result.ext, result.size_bytes)
+        else:
+            report.results.append(result)
+
     if workers <= 1:
         for p in candidates():
-            report.results.append(estimate_one(p, fast=fast))
+            accept(estimate_one(p, fast=fast))
             tick()
     else:
         # Bounded in-flight window keeps memory flat on huge trees.
@@ -241,9 +318,10 @@ def scan_path(
                 pending.add(pool.submit(estimate_one, p, fast))
                 if len(pending) >= workers * 8:
                     done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                    report.results.extend(f.result() for f in done)
+                    for f in done:
+                        accept(f.result())
                     tick()
             for f in as_completed(pending):
-                report.results.append(f.result())
+                accept(f.result())
         report.results.sort(key=lambda r: str(r.path))
     return report

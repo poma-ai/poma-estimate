@@ -1,7 +1,7 @@
 [project]
 name = "poma-estimate"
-version = "0.2.3"
-description = "Scan a folder and count POMA units per file before uploading."
+version = "0.4.0"
+description = "Scan a folder before uploading, print estimated PrimeCut pages and index4.ai counts, and save a shareable result."
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "POMA AI GmbH, Berlin" }]

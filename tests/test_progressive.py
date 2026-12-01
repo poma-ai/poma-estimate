@@ -76,15 +76,20 @@ def test_sampling_stage_extrapolates(tmp_path, monkeypatch):
     exact = est.expected
     first_sample = next(s for s in stages if 0.05 * s.total <= s.measured < s.total)
     assert abs(first_sample.expected - exact) / exact < 0.15
+    for s in stages:  # sampled or not, the per-group bytes add up to the walk's bytes
+        if s.measured and s.counts:
+            assert abs(sum(c["bytes"] for c in s.counts.values()) - s.total_bytes) <= len(s.counts), s.measured
 
 
 def test_media_is_always_exhaustive(tmp_path):
     import struct
     for i in range(30):
-        data = b"\0" * (176_400 * (60 if i != 7 else 3600))
-        hdr = b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + struct.pack(
-            "<IHHIIHH", 16, 1, 2, 44100, 176_400, 4, 16)
-        (tmp_path / f"a{i}.wav").write_bytes(hdr + b"data" + struct.pack("<I", len(data)) + data)
+        n = 176_400 * (60 if i != 7 else 3600)  # sample bytes; written sparse (truncate), not as real zeros
+        hdr = b"RIFF" + struct.pack("<I", 36 + n) + b"WAVEfmt " + struct.pack(
+            "<IHHIIHH", 16, 1, 2, 44100, 176_400, 4, 16) + b"data" + struct.pack("<I", n)
+        with open(tmp_path / f"a{i}.wav", "wb") as f:
+            f.write(hdr)
+            f.truncate(len(hdr) + n)
     stages = []
     _, est = scan_progressive(tmp_path, on_stage=stages.append)
     assert est.expected == 29 + 60  # the 1-hour outlier is never missed
@@ -160,7 +165,7 @@ def test_process_pool_matches_threads(tmp_path):
 
 
 def test_process_pool_survives_a_crashing_worker(tmp_path, monkeypatch):
-    """A worker that dies (native crash, killed for memory) costs only its file, not the scan."""
+    """A worker that dies (native crash, killed for memory) loses only its file, not the scan."""
     site = tmp_path / "site"
     site.mkdir()
     (site / "sitecustomize.py").write_text(

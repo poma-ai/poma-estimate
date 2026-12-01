@@ -13,6 +13,7 @@ import multiprocessing
 import os
 import random
 import signal
+import stat
 import sys
 import time
 from collections import defaultdict
@@ -22,9 +23,12 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from pathlib import Path
 
+from poma_estimate import distribution
 from poma_estimate import measures as M
+from poma_estimate.difficulty import pages_for, pages_unread
 from poma_estimate.credit_math import KB_PER_CREDIT, CreditBand
-from poma_estimate.scan import FileResult, ScanReport, _UF_DATALESS, _classify, estimate_one
+from poma_estimate.scan import FileResult, ScanReport, _classify, estimate_one, is_cloud_placeholder, record_cloud, record_cloud_file
+from poma_estimate.result_file import is_result_file, is_result_name
 
 FRACTIONS = (0.01, 0.03, 0.10, 0.30, 1.0)
 MIN_PER_STRATUM = 3
@@ -66,6 +70,11 @@ class Estimate:
     rel_err_at_budget: float | None = None
     var_sampling: float = 0.0  # variance from sampling within measured strata: shrinks ~ (1 - n/N) / n
     var_floor: float = 0.0  # size-model floors and unmeasured strata: shrink ~ (1 - n/N)^2
+    archives_pending: int = 0  # archives found by the walk but not measured yet (contents unknown)
+    files_dropped: int = 0  # files that vanished or crashed every retry: in no count
+    index4ai: dict | None = None  # measures.index4ai_totals over the unrounded counts
+    index_kinds: dict | None = None  # distribution.py: kind -> {"pages", "files"}, extrapolated like the units
+    pages_estimate: float | None = None  # line 1: detailed PDF units, difficulty-weighted units for other files
 
 
 def project(est: Estimate, rate: float, seconds_left: float, done: int | None = None,
@@ -206,14 +215,19 @@ def walk(root: Path, recursive: bool, include_icloud: bool, report: ScanReport,
     """Collect supported files with their sizes in one pass: no hidden
     entries, no symlinks, one stat per file."""
     out = [] if out is None else out
-    if root.is_file():
+    st = root.stat(follow_symlinks=False)
+    if stat.S_ISLNK(st.st_mode):
+        return out
+    if stat.S_ISDIR(st.st_mode) and is_cloud_placeholder(st):
+        record_cloud(report, root, st)
+        return out
+    if stat.S_ISREG(st.st_mode):
         ext = root.suffix.lstrip(".").lower()
-        st = root.stat()
         if _classify(ext) is None:
             report.unsupported += 1
             return out
-        if not include_icloud and getattr(st, "st_flags", 0) & _UF_DATALESS:
-            report.icloud_skipped.append(root)
+        if is_cloud_placeholder(st):
+            record_cloud(report, root, st)
             return out
         out.append(Entry(root, ext, st.st_size))
         return out
@@ -239,6 +253,10 @@ def walk(root: Path, recursive: bool, include_icloud: bool, report: ScanReport,
                     if e.is_symlink():
                         continue
                     if e.is_dir(follow_symlinks=False):
+                        st = e.stat(follow_symlinks=False)
+                        if is_cloud_placeholder(st):
+                            record_cloud(report, Path(e.path), st)
+                            continue
                         if recursive:
                             stack.append(e.path)
                         continue
@@ -249,8 +267,11 @@ def walk(root: Path, recursive: bool, include_icloud: bool, report: ScanReport,
                         report.unsupported += 1
                         continue
                     st = e.stat(follow_symlinks=False)
-                    if not include_icloud and getattr(st, "st_flags", 0) & _UF_DATALESS:
-                        report.icloud_skipped.append(Path(e.path))
+                    if is_cloud_placeholder(st):
+                        record_cloud(report, Path(e.path), st)
+                        continue
+                    if is_result_name(e.name) and is_result_file(Path(e.path), st.st_size):
+                        report.result_files_skipped += 1
                         continue
                     out.append(Entry(Path(e.path), ext, st.st_size))
                 except OSError:
@@ -298,10 +319,21 @@ def combine(
     report: ScanReport,
 ) -> Estimate:
     exp = lo = hi = var = var_floor = 0.0
+    p_est = 0.0  # line 1: per-file estimates, extrapolated with the same sampling weights as units
     totals: dict = {}
-    n_meas = n_tot = n_done = b_meas = b_tot = approx = errs = 0
+    kinds: dict[str, dict] = {}
+
+    def add_kinds(parts: dict, scale: float = 1.0) -> None:
+        for k, (pages, files, ipages) in parts.items():
+            c = kinds.setdefault(k, {"pages": 0.0, "files": 0.0, "ipages": 0.0})
+            c["pages"] += pages * scale
+            c["files"] += files * scale
+            c["ipages"] += ipages * scale
+
+    n_meas = n_tot = n_done = b_meas = b_tot = approx = errs = arch_pending = 0
     n_failed = sum(len(v) for v in failed.values())
     for key, ents in strata.items():
+        ents = [e for e in ents if e.path not in report.cloud_sizes]
         res = measured.get(key, [])
         n = len(res)
         bad = failed.get(key, set())
@@ -318,8 +350,14 @@ def combine(
         errs += sum(1 for r in res if r.error)
         if N <= 0:
             continue
+        if _classify(key[0]) == "archive":
+            arch_pending += max(0, N - n)
         if n == 0:
             g = sum(rough_units(e.ext, e.size) for e in ents)
+            for e in ents:
+                y = rough_units(e.ext, e.size)
+                p_est += pages_unread(e.ext, y)
+                add_kinds(distribution.split_unread(e.ext, y))
             exp += g
             lo += g * 0.5
             hi += g * 2
@@ -332,13 +370,20 @@ def combine(
         mean = sum(ys) / n
         exp += N * mean
         exact_bytes = sum(e.size for e in ents)  # sizes are known for every file, measured or not
-        g = None
+        for r, y in zip(res, ys):
+            p_est += N * (pages_unread(r.ext, y) if r.error else pages_for(r.ext, r.detail, r.band.expected)) / n
+            add_kinds(distribution.split_unread(r.ext, y) if r.error else
+                      distribution.split(r.ext, r.detail, r.band.expected), N / n)
+        sample_bytes = sum(r.size_bytes for r in res)
+        # On-disk sizes scale by the stratum's walk bytes over the sample's bytes (exact once every
+        # file is measured); counts scale by N/n. A stratum can hold several groups (a misnamed
+        # file), so each group gets the bytes of its own files, not the whole stratum's.
+        ratio = exact_bytes / sample_bytes if sample_bytes else N / n
         for r in res:
             g, m = M.counts_for_result(r)
-            m = dict(m, bytes=0)
+            sized = {k: m.pop(k) for k in ("bytes", "unlisted_bytes", "unmeasured_bytes") if k in m}
             M.add(totals, g, m, N / n)  # each measured file stands for N/n files of its stratum
-        if g is not None:
-            M.add(totals, g, {"bytes": exact_bytes})
+            M.add(totals, g, sized, ratio)
         lo += N * sum((r.band.low if not r.error else 0.5 * y) for r, y in zip(res, ys)) / n
         hi += N * sum((r.band.high if not r.error else 2.0 * y) for r, y in zip(res, ys)) / n
         if n >= N:
@@ -366,6 +411,9 @@ def combine(
         approx_files=approx, unreadable_dirs=report.unreadable_dirs,
         unreadable_files=errs + n_failed, counts=M.rounded(totals),
         var_sampling=var, var_floor=var_floor,
+        archives_pending=arch_pending, files_dropped=n_failed, index4ai=M.index4ai_totals(totals),
+        index_kinds=kinds,
+        pages_estimate=p_est,
     )
 
 
@@ -407,38 +455,48 @@ def _scan_progressive(
     emit = on_stage or (lambda e: None)
 
     entries: list[Entry] = []
-    try:
-        walk(root, recursive, include_icloud, report, deadline, entries)
-    except KeyboardInterrupt:
-        report.walk_incomplete = True
-        strata = _stratify(entries)
-        est = combine(strata, defaultdict(list), defaultdict(set), "discovery (stopped by user)",
-                      time.monotonic() - t0, report)
-        est.stopped = "stopped by user"
-        return report, est
-    strata = _stratify(entries)
     measured: dict[tuple, list[FileResult]] = defaultdict(list)
     failed: dict[tuple, set] = defaultdict(set)
-    pos: dict[tuple, int] = defaultdict(int)  # next unsubmitted index per stratum
-    est = combine(strata, measured, failed, "walked, size-based guess", time.monotonic() - t0, report)
-    emit(est)
-    if not entries:
+    walk_finished = False
+    pool = None
+    try:
+        walk(root, recursive, include_icloud, report, deadline, entries)
+        walk_finished = True
+        strata = _stratify(entries)
+        pos: dict[tuple, int] = defaultdict(int)  # next unsubmitted index per stratum
+        est = combine(strata, measured, failed, "walked, size-based guess", time.monotonic() - t0, report)
+        emit(est)
+        if time.monotonic() >= deadline:
+            est.stopped = "time budget reached"
+            return report, est
+        if not entries:
+            return report, est
+
+        if processes:
+            _start_quiet_resource_tracker()
+            if os.name == "nt":
+                workers = min(workers, 61)  # the Windows process pool's limit
+            ctx = multiprocessing.get_context("spawn")
+            slots = ctx.Array("d", [-1.0] * (2 * workers * 4), lock=False)
+
+            def new_pool():
+                return ProcessPoolExecutor(max_workers=workers, mp_context=ctx, initializer=_worker_init,
+                                           initargs=(slots, ctx.Value("i", 0)))
+            pool = new_pool()
+        else:
+            slots = None
+            pool = ThreadPoolExecutor(max_workers=workers)
+    except KeyboardInterrupt:
+        # Discovery, stratification, the first progress message and worker setup all
+        # precede measuring. Preserve discovered sizes even if no file was measured.
+        report.walk_incomplete = report.walk_incomplete or not walk_finished
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+        est = combine(_stratify(entries), measured, failed, "discovery (stopped by user)",
+                      time.monotonic() - t0, report)
+        est.stopped = "stopped by user"
+        est.complete = est.exact = False
         return report, est
-
-    if processes:
-        _start_quiet_resource_tracker()
-        if os.name == "nt":
-            workers = min(workers, 61)  # the Windows process pool's limit
-        ctx = multiprocessing.get_context("spawn")
-        slots = ctx.Array("d", [-1.0] * (2 * workers * 4), lock=False)
-
-        def new_pool():
-            return ProcessPoolExecutor(max_workers=workers, mp_context=ctx, initializer=_worker_init,
-                                       initargs=(slots, ctx.Value("i", 0)))
-        pool = new_pool()
-    else:
-        slots = None
-        pool = ThreadPoolExecutor(max_workers=workers)
     in_flight: dict[int, tuple] = {}  # task id -> (stratum, submit time) for every submitted, unfinished file
 
     def running_starts() -> list[tuple]:
@@ -468,7 +526,7 @@ def _scan_progressive(
             if shield:
                 signal.signal(signal.SIGINT, old)
     last_emit = time.monotonic()
-    cost: dict[tuple, list] = defaultdict(lambda: [0.0, 0])  # per stratum: worker-seconds, files timed
+    timing: dict[tuple, list] = defaultdict(lambda: [0.0, 0])  # per stratum: worker-seconds, files timed
     stop = None  # None | "time budget reached" | "stopped by user"
     sampled_keys = [k for k in strata if _classify(k[0]) != "media"]
     sampled_total = sum(len(strata[k]) for k in sampled_keys)
@@ -478,15 +536,15 @@ def _scan_progressive(
         e = combine(strata, measured, failed, label, now - t0, report)
         # Remaining work = files left in each stratum x that stratum's mean worker-seconds per file
         # (the overall mean where none was timed yet), spread over the workers. Per stratum, because
-        # costs differ by orders of magnitude between types and sizes; worker time, so idle time and
+        # durations differ by orders of magnitude between types and sizes; worker time, so idle time and
         # strata already finished do not distort it.
         # Files still running count with the time they have run so far: fast files finish first,
         # so finished files alone make the remaining work look cheaper than it is.
-        cost_now = {k: [c[0], c[1]] for k, c in cost.items()}
+        timing_now = {k: [c[0], c[1]] for k, c in timing.items()}
         for k, t in (running_starts() if running is None else running):
-            cost_now.setdefault(k, [0.0, 0])[0] += max(0.0, now - t)
-        t_all = sum(c[0] for c in cost_now.values())
-        n_all = sum(c[1] for c in cost_now.values())
+            timing_now.setdefault(k, [0.0, 0])[0] += max(0.0, now - t)
+        t_all = sum(c[0] for c in timing_now.values())
+        n_all = sum(c[1] for c in timing_now.values())
         if n_all < 2 or t_all <= 0:
             return e
         mean_all = t_all / n_all
@@ -496,7 +554,7 @@ def _scan_progressive(
             left = len(ents) - len(measured.get(k, ())) - len(failed.get(k, ()))
             if left <= 0:
                 continue
-            c = cost_now.get(k)
+            c = timing_now.get(k)
             s_k = left * (c[0] / c[1] if c and c[1] else mean_all) / workers
             if _classify(k[0]) == "media":
                 media_s += s_k
@@ -597,9 +655,11 @@ def _scan_progressive(
                     except Exception:
                         failed[key].add(ent.path)
                         continue
-                    cost[key][0] += dt
-                    cost[key][1] += 1
-                    if r.detail.get("kind") == "skipped":
+                    timing[key][0] += dt
+                    timing[key][1] += 1
+                    if r.detail.get("cloud_placeholder"):
+                        record_cloud_file(report, r.path, r.ext, r.size_bytes)
+                    elif r.detail.get("kind") == "skipped":
                         failed[key].add(ent.path)
                     else:
                         measured[key].append(r)

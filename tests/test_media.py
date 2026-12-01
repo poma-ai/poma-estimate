@@ -25,7 +25,8 @@ def test_mp4_mvhd_duration(tmp_path):
 
 def test_size_fallback_is_banded(tmp_path):
     p = tmp_path / "x.mkv"
-    p.write_bytes(b"\0" * 200_000_000)
+    with open(p, "wb") as f:
+        f.truncate(200_000_000)  # sparse: the size is what matters, not the bytes
     band, d = estimate_media(p, "mkv", p.stat().st_size)
     assert d["method"] == "size" and band.low < band.expected < band.high
 
