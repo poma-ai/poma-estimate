@@ -1,0 +1,2 @@
+# Bundled data is checked byte for byte; keep it out of line-ending conversion.
+src/poma_estimate/data/** -text
