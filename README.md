@@ -129,6 +129,9 @@ and significant image placements. Layout padding does not suppress the OCR
 allowance, and extracted text token counts are unchanged by this normalization.
 Text-only, scanned and mixed PDFs use the same calculation, including estimated
 OCR text only for pages counted as scanned, plus description tokens for images.
+PDF text uses the bundled pdfminer parser on every operating system, so installed
+PDF command-line tools do not change the estimate. Extraction can take longer on
+systems that previously used an installed `pdftotext` command.
 The expected token count is extracted text tokens + scanned pages x 850 +
 significant image placements x 80; units are the larger of the page count and
 the token count rounded up to 1,000-token blocks. When these inputs are

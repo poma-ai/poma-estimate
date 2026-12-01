@@ -14,9 +14,6 @@ cannot be read, embedded-image references supply a fallback count.
 import io
 from pathlib import Path
 
-import shutil
-import subprocess
-
 from pdfminer.high_level import extract_text
 from pdfminer.pdfparser import PDFSyntaxError
 from pypdf import PdfReader
@@ -36,11 +33,6 @@ from poma_estimate.estimators.office import (
     SHORT_TOKENS_LOW,
 )
 from poma_estimate.tokenizer import count_tokens
-
-# Poppler binaries (pdfinfo / pdftotext) extract page count and text
-# roughly 5-50× faster than pypdf + pdfminer.six. We sniff for them at
-# import time so the choice is made once per process.
-_PDFTOTEXT = shutil.which("pdftotext")
 
 # Tokens/page assumed for scans (no local OCR): 850 expected, with a band from sparse
 # single scans (280) to image-heavy pages (1,800). The page floor still binds below 1,000.
@@ -402,26 +394,13 @@ def _count_embedded_images(data: bytes) -> tuple[int | None, int | None]:
     return total, len(seen_object_ids)
 
 
-def _extract_text_fast(path: Path, data: bytes) -> str | None:
-    """Use pdftotext (Poppler) if available, fall back to pdfminer.
+def _extract_text(data: bytes) -> str | None:
+    """Use the bundled parser so host PDF tools cannot change the estimate.
 
-    pdftotext is C-compiled and processes ~100 pages/sec on digital
-    PDFs; pdfminer.six processes ~5-10 pages/sec. On a multi-MB
-    text-dense PDF that's a 10-20× speedup, which is the difference
-    between a usable corpus scan and a multi-day one.
+    System pdftotext versions can produce different layout whitespace and
+    therefore different token counts for the same PDF. Keep one parser on
+    every operating system, reading the same bytes without text-mode I/O.
     """
-    if _PDFTOTEXT:
-        try:
-            result = subprocess.run(
-                [_PDFTOTEXT, "-q", "-layout", "-enc", "UTF-8", str(path), "-"],
-                capture_output=True,
-                timeout=60,
-                check=False,
-            )
-            if result.returncode == 0 and result.stdout:
-                return result.stdout.decode("utf-8", errors="replace")
-        except (subprocess.TimeoutExpired, OSError):
-            pass
     try:
         return extract_text(io.BytesIO(data)) or ""
     except Exception:
@@ -431,14 +410,12 @@ def _extract_text_fast(path: Path, data: bytes) -> str | None:
 def estimate_pdf(path: Path, fast: bool = False) -> tuple[CreditBand, dict]:
     """Estimate a PDF's unit count.
 
-    fast=False (default): full per-file analysis — page count,
+    fast=False (default): full per-file analysis: page count,
         per-page text extraction, embedded-image enumeration. Most
         accurate, but ~1-3 sec per file.
 
     fast=True: skip text extraction and embedded-image enumeration.
-        Use file-size as a corner alongside page count. ~10-50× faster
-        per file. Still uses pdftotext when available, but only for
-        cheap header reads, not full extraction.
+        Use page count with a per-page token allowance on every system.
     """
     data = path.read_bytes()
     # A PDF that cannot be parsed (encrypted, damaged) raises: the scanner then counts it by size only
@@ -446,27 +423,13 @@ def estimate_pdf(path: Path, fast: bool = False) -> tuple[CreditBand, dict]:
     raw_pages, pages = _count_pages(data)
 
     if fast:
-        # Fast path: page count (cheap via pypdf trailer) + pdftotext
-        # for the token side if Poppler is available. Skip
-        # embedded-image enumeration (the slow part). Skip filesize
-        # corner for PDFs — PDF filesize is dominated by embedded
+        # Skip text extraction and embedded-image enumeration. Do not select
+        # a different measurement based on installed system PDF tools.
+        # Skip the filesize corner: PDF filesize is dominated by embedded
         # image bytes, NOT by text-dense content, so it produces
         # wildly wrong estimates on image-heavy decks. Page count is
         # the only consistently-meaningful PDF signal.
-        if _PDFTOTEXT:
-            try:
-                result = subprocess.run(
-                    [_PDFTOTEXT, "-q", "-enc", "UTF-8", str(path), "-"],
-                    capture_output=True,
-                    timeout=30,
-                    check=False,
-                )
-                text = result.stdout.decode("utf-8", errors="replace") if result.returncode == 0 else ""
-            except (subprocess.TimeoutExpired, OSError):
-                text = ""
-        else:
-            text = ""
-        raw_tokens = count_tokens(text) if text else pages * _SCANNED_PAGE_TOKEN_FLOOR
+        raw_tokens = pages * _SCANNED_PAGE_TOKEN_FLOOR
         body_tokens = apply_fast_overhead(raw_tokens, "pdf")
         band = band_for(
             pages=pages,
@@ -480,20 +443,20 @@ def estimate_pdf(path: Path, fast: bool = False) -> tuple[CreditBand, dict]:
             "pages_raw": raw_pages,
             "presplit_adjusted": pages != raw_pages,
             "fast_mode": True,
-            "pdftotext_used": _PDFTOTEXT is not None and bool(text),
+            "pdftotext_used": False,
             "ocr_pages_est": None,
             "scanned": None,
-            "body_tokens_extracted": raw_tokens if text else None,
+            "body_tokens_extracted": None,
             "body_tokens_with_overhead": body_tokens,
             "tokens_low": body_tokens,
             "tokens_expected": body_tokens,
             "tokens_high": body_tokens,
         }
 
-    text = _extract_text_fast(path, data)
+    text = _extract_text(data)
     body_tokens = count_tokens(text) if text and text.strip() else 0
-    # Pages without a usable text layer go through OCR in the platform. pdftotext and
-    # pdfminer both separate pages with form feeds; count the near-empty ones. When the
+    # Pages without a usable text layer go through OCR in the platform. pdfminer
+    # separates pages with form feeds; count the near-empty ones. When the
     # split does not line up with the page count, fall back to the document-wide verdict.
     # Collapse layout padding before the character threshold, preserving word separators.
     page_texts = (text or "").split("\x0c")
@@ -547,7 +510,7 @@ def estimate_pdf(path: Path, fast: bool = False) -> tuple[CreditBand, dict]:
         "n_images_unique": n_images_unique,
         "n_images_significant": n_images_significant,  # drawn at >= 5 % of the page (the ones that get described)
         "n_images_sig_pixels": n_images_sig_pixels,    # >= 100x100 px and >= 5 KB
-        "pdftotext_used": _PDFTOTEXT is not None,
+        "pdftotext_used": False,
         "tokens_low": body_low + img_low,
         "tokens_expected": body_exp + img_exp,
         "tokens_high": body_high + img_high,

@@ -1,8 +1,11 @@
 """Synthetic PDFs exercise detailed estimates and explicit missing-input fallbacks."""
 
+import importlib
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 
 import pytest
 from pypdf import PdfWriter
@@ -18,6 +21,39 @@ from poma_estimate.estimators.office import SHORT_TOKENS_EXPECTED, SHORT_TOKENS_
 from poma_estimate.output import render_json, render_table
 from poma_estimate.scan import FileResult, ScanReport
 from poma_estimate.tokenizer import count_tokens
+
+
+@pytest.fixture(params=[None, "lf", "crlf", "wide-crlf"],
+                ids=["no-pdftotext", "pdftotext-lf", "pdftotext-crlf", "pdftotext-wide-crlf"])
+def system_pdftotext(request, monkeypatch):
+    """Simulate host PDF tools with differing layout output, without installing one."""
+    command = "pdftotext-simulation"
+    which = shutil.which
+    run = subprocess.run
+    extract_text = pdf.extract_text
+
+    def simulated_run(args, **kwargs):
+        if args[0] != command:
+            return run(args, **kwargs)
+        text = extract_text(io.BytesIO(Path(args[-2]).read_bytes()))
+        text = "\n".join(line.rstrip(" ") for line in text.split("\n"))
+        text = text.replace("\x0c", "\n\x0c")
+        if request.param == "wide-crlf":
+            # Two spaces between words reproduce the Windows CI token counts:
+            # 1,841 per dense page, or 1,843 with the extra clipping text.
+            text = text.replace(" ", "  ")
+        if request.param in {"crlf", "wide-crlf"}:
+            text = text.replace("\n", "\r\n")
+        return subprocess.CompletedProcess(args, 0, stdout=text.encode("utf-8"), stderr=b"")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "which", lambda name: (command if request.param else None)
+                      if name == "pdftotext" else which(name))
+        patch.setattr(subprocess, "run", simulated_run)
+        # Discovery used to happen at import time. Exercise it with and without a tool.
+        importlib.reload(pdf)
+        yield
+    importlib.reload(pdf)
 
 
 def _write_pdf(path, pages, *, text_commands=None, image_commands="q 300 0 0 300 40 40 cm /Im Do Q\n",
@@ -138,14 +174,11 @@ def test_mixed_pdf_uses_text_scans_and_image_placements(tmp_path):
     assert payload["primecut_pages_estimate"]["pages"] == est.pages_estimate
 
 
-@pytest.mark.parametrize("extractor", ["default", "pdfminer"])
 @pytest.mark.parametrize("ocr_pages", [0, 2])
-def test_sparse_pdf_uses_measured_ocr_pages_in_every_band(tmp_path, monkeypatch, extractor, ocr_pages):
+def test_sparse_pdf_uses_measured_ocr_pages_in_every_band(tmp_path, system_pdftotext, ocr_pages):
     path = tmp_path / "sparse.pdf"
     text = "example " * 28
     _write_pdf(path, [(text, 2)] * (3 - ocr_pages) + [("", 2)] * ocr_pages)
-    if extractor == "pdfminer":
-        monkeypatch.setattr(pdf, "_PDFTOTEXT", None)
     report, est = pg.scan_progressive(path)
     result = report.results[0]
     assert not result.error
@@ -166,22 +199,20 @@ def test_sparse_pdf_uses_measured_ocr_pages_in_every_band(tmp_path, monkeypatch,
     assert payload["counts"]["pdf"]["scanned_files"] == 0
 
 
-@pytest.mark.parametrize("extractor", ["default", "pdfminer", "layout"])
-def test_layout_padding_does_not_hide_sparse_text_pages(tmp_path, monkeypatch, extractor):
+@pytest.mark.parametrize("padded_layout", [False, True], ids=["extracted", "layout"])
+def test_layout_padding_does_not_hide_sparse_text_pages(tmp_path, monkeypatch, system_pdftotext, padded_layout):
     path = tmp_path / "labels.pdf"
     commands = "".join(
         f"BT /F1 10 Tf {40 + i * 50} {750 - i * 20} Td (Example label {i}) Tj ET\n"
         for i in range(8)
     )
     _write_pdf(path, [("", 2)], text_commands=commands)
-    if extractor == "pdfminer":
-        monkeypatch.setattr(pdf, "_PDFTOTEXT", None)
-    elif extractor == "layout":
+    if padded_layout:
         padded = "\n".join(" " * (10 * i) + f"Example label {i}" for i in range(8)) + "\x0c"
-        monkeypatch.setattr(pdf, "_extract_text_fast", lambda path, data: padded)
-    text = pdf._extract_text_fast(path, path.read_bytes())
+        monkeypatch.setattr(pdf, "_extract_text", lambda data: padded)
+    text = pdf._extract_text(path.read_bytes())
     assert len(" ".join(text.split())) < 200
-    if extractor == "layout" or (extractor == "default" and pdf._PDFTOTEXT):
+    if padded_layout:
         assert len(text.strip()) >= 200
     report, est = pg.scan_progressive(path)
     result = report.results[0]
@@ -198,7 +229,7 @@ def test_layout_padding_does_not_hide_sparse_text_pages(tmp_path, monkeypatch, e
 
 
 @pytest.mark.parametrize("clip_operator", ["W", "W*"])
-def test_clipped_thumbnails_do_not_add_description_tokens(tmp_path, clip_operator):
+def test_clipped_thumbnails_do_not_add_description_tokens(tmp_path, system_pdftotext, clip_operator):
     path = tmp_path / "thumbnails.pdf"
     commands = f"q 40 40 40 40 re {clip_operator} n 300 0 0 300 40 40 cm /Im Do Q\n"
     _write_pdf(path, [("word " * 920, 1)] * 4, image_commands=commands)
@@ -295,18 +326,15 @@ def test_image_area_is_limited_to_the_visible_page(tmp_path, crop_box):
 
 
 @pytest.mark.parametrize("form_depth", [0, 1, 2], ids=["page", "form", "nested-form"])
-@pytest.mark.parametrize("extractor", ["default", "pdfminer"])
 @pytest.mark.parametrize("clip_commands", [
     "40 40 m 80 40 80 80 40 80 c h W n",
     *(f"BT /F1 48 Tf 40 200 Td {mode} Tr (TEXT) Tj ET" for mode in range(4, 8)),
 ], ids=["curved-path", "fill-text", "stroke-text", "fill-stroke-text", "clip-only-text"])
-def test_unsupported_image_clip_reports_missing_placement_count(tmp_path, monkeypatch, form_depth, extractor,
+def test_unsupported_image_clip_reports_missing_placement_count(tmp_path, system_pdftotext, form_depth,
                                                                clip_commands):
     path = tmp_path / "unsupported-clip.pdf"
     commands = f"q {clip_commands} 300 0 0 300 40 40 cm /Im Do Q\n"
     _write_pdf(path, [("word " * 920, 1)], image_commands=commands, image_form_depth=form_depth)
-    if extractor == "pdfminer":
-        monkeypatch.setattr(pdf, "_PDFTOTEXT", None)
     report, est = pg.scan_progressive(path)
     result = report.results[0]
     assert not result.error
@@ -331,10 +359,9 @@ def test_unsupported_image_clip_reports_missing_placement_count(tmp_path, monkey
     assert "embedded-image references" in stream.getvalue()
 
 
-@pytest.mark.parametrize("extractor", ["default", "pdfminer"])
 @pytest.mark.parametrize("clip_operator", ["W", "W*"])
 @pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reversed"])
-def test_self_intersecting_image_clips_report_missing_count(tmp_path, monkeypatch, extractor, clip_operator,
+def test_self_intersecting_image_clips_report_missing_count(tmp_path, system_pdftotext, clip_operator,
                                                           reverse):
     path = tmp_path / "star-clips.pdf"
     points = [(300, 380), (406, 54), (129, 256), (471, 256), (194, 54)]
@@ -344,8 +371,6 @@ def test_self_intersecting_image_clips_report_missing_count(tmp_path, monkeypatc
     commands = "".join(f"q 1 0 0 1 0 {y} cm {star} h {clip_operator} n "
                        "400 0 0 400 100 0 cm /Im Do Q\n" for y in (0, 400))
     _write_pdf(path, [("", 1)], image_commands=commands)
-    if extractor == "pdfminer":
-        monkeypatch.setattr(pdf, "_PDFTOTEXT", None)
     report, est = pg.scan_progressive(path)
     result = report.results[0]
     assert not result.error
@@ -517,7 +542,6 @@ def test_image_mask_paints_with_the_selected_fill_pattern(tmp_path, inline, is_m
     assert pdf._significant_images(path.read_bytes()) == ((None, None) if is_mask else (1, 0))
 
 
-@pytest.mark.parametrize("extractor", ["default", "pdfminer"])
 @pytest.mark.parametrize("prefix", [
     "",
     "/Pattern CS /Tile SCN",
@@ -529,7 +553,7 @@ def test_image_mask_paints_with_the_selected_fill_pattern(tmp_path, inline, is_m
     "/Pattern CS /Tile SCN 0 G 0 0 600 600 re S",
 ], ids=["unselected", "unused-stroke", "unused-fill", "stroke-selected-fill-painted",
         "fill-selected-stroke-painted", "restored-color", "reset-fill-color", "reset-stroke-color"])
-def test_unused_pattern_keeps_direct_image_measurements(tmp_path, monkeypatch, extractor, prefix):
+def test_unused_pattern_keeps_direct_image_measurements(tmp_path, system_pdftotext, prefix):
     path = tmp_path / "direct-images.pdf"
     _write_pattern_pdf(path)
     writer = PdfWriter(clone_from=path)
@@ -539,8 +563,6 @@ def test_unused_pattern_keeps_direct_image_measurements(tmp_path, monkeypatch, e
     commands = "".join(f"q 300 0 0 300 {x} {y} cm /Im Do Q\n" for x in (0, 300) for y in (0, 300))
     page["/Contents"].set_data((prefix + "\n" + commands).encode("ascii"))
     writer.write(path)
-    if extractor == "pdfminer":
-        monkeypatch.setattr(pdf, "_PDFTOTEXT", None)
     report, est = pg.scan_progressive(path)
     result = report.results[0]
     assert not result.error
@@ -653,10 +675,9 @@ def test_all_image_counts_unavailable_report_omitted_descriptions(tmp_path, monk
 
 
 @pytest.mark.parametrize("include_measured", [False, True])
-def test_unavailable_text_is_not_reported_as_a_measured_scan(tmp_path, monkeypatch, include_measured):
+def test_unavailable_text_is_not_reported_as_a_measured_scan(tmp_path, monkeypatch, system_pdftotext, include_measured):
     path = tmp_path / "text.pdf"
     _write_pdf(path, [("word " * 1200, 0)])
-    monkeypatch.setattr(pdf, "_PDFTOTEXT", None)
     unreadable_data = path.read_bytes()
     extract_text = pdf.extract_text
 
@@ -692,10 +713,9 @@ def test_unavailable_text_is_not_reported_as_a_measured_scan(tmp_path, monkeypat
     assert sum(density.values()) == int(include_measured)
 
 
-def test_fast_pdf_reports_features_it_did_not_measure(tmp_path, monkeypatch):
+def test_fast_pdf_reports_features_it_did_not_measure(tmp_path, system_pdftotext):
     path = tmp_path / "fast.pdf"
     _write_pdf(path, [("word " * 1200, 1)])
-    monkeypatch.setattr(pdf, "_PDFTOTEXT", None)
     report, est = pg.scan_progressive(path, fast=True)
     payload = json.loads(render_json(report, est, path, with_scan_code=True))
     method = payload["files"][0]["detail"]["page_estimate"]

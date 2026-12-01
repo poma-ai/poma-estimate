@@ -235,15 +235,18 @@ def test_cloud_size_excluded_from_local_totals(tmp_path, monkeypatch):
     assert est.counts["text"]["tokens"] == 1
 
 
-def test_argument_error_omits_controls_and_unencodable_input(monkeypatch, saved_results):
+@pytest.mark.parametrize("newline", [None, "\n", "\r\n"], ids=["native", "lf", "crlf"])
+def test_argument_error_omits_controls_and_unencodable_input(monkeypatch, saved_results, newline):
     data = io.BytesIO()
-    stream = io.TextIOWrapper(data, encoding="cp1252", errors="strict", write_through=True)
+    stream = io.TextIOWrapper(data, encoding="cp1252", errors="strict", newline=newline, write_through=True)
     monkeypatch.setattr(sys, "stderr", stream)
     with pytest.raises(SystemExit) as exc:
         cli.main(["--bad\n\x1b資料"])
     assert exc.value.code == 2
     text = data.getvalue().decode("cp1252")
+    # Compare exact output, including native line endings, without hiding controls.
+    eol = os.linesep if newline is None else newline
     assert text == (
-        "usage: poma-estimate [--help] [--version] [path]\n"
-        "poma-estimate: error: unrecognized arguments\n"
+        f"usage: poma-estimate [--help] [--version] [path]{eol}"
+        f"poma-estimate: error: unrecognized arguments{eol}"
     )
